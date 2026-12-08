@@ -7,6 +7,7 @@
     'use strict';
 
     var INR = new Intl.NumberFormat('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+    var INR2 = new Intl.NumberFormat('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     var PLACEHOLDER = 'data:image/svg+xml;utf8,' + encodeURIComponent(
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f4f4f6"/><stop offset="1" stop-color="#e4e4e8"/></linearGradient></defs><rect width="400" height="400" fill="url(#g)"/><g fill="none" stroke="#b9b9c0" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"><rect x="120" y="130" width="160" height="140" rx="18"/><circle cx="165" cy="175" r="14"/><path d="m130 255 52-52 40 40 22-22 36 36"/></g></svg>');
 
@@ -25,7 +26,9 @@
 
         price: function (n) {
             n = Number(n) || 0;
-            return '₹' + INR.format(Math.round(n * 100) / 100);
+            n = Math.round(n * 100) / 100;
+            /* whole rupees stay plain (₹1,200); any paise show as two digits (₹1,274.40, never ₹1,274.4) */
+            return '₹' + (Number.isInteger(n) ? INR : INR2).format(n);
         },
         date: function (v) {
             if (!v) return '-';
