@@ -1,8 +1,16 @@
 /* ==========================================================================
    BESTOW - CHECKOUT AND RAZORPAY PAYMENTS
-   Flow:  create-payment-order (server prices everything)  ->  Razorpay Checkout
-          ->  verify-payment (HMAC signature check, invoice PDF, email)  ->  success page
-   The browser never decides the amount and never sees the Razorpay secret.
+
+   How a payment works (nothing here can be changed from the browser):
+   1. The browser sends only product ids, quantities and the customer's details.
+   2. The server ("create-payment-order") works out every price, checks stock, coupon and points,
+      creates the Razorpay order and returns the exact amount plus the Razorpay key id to use.
+   3. Razorpay's secure window takes the payment (UPI, cards, net banking, wallets).
+   4. The browser sends the payment signature to "verify-payment". The server checks it with the
+      Razorpay key secret, marks the order paid, and e-mails the invoice. A Razorpay webhook does the
+      same if the browser closes early, so a paid order is never lost.
+
+   This file holds no secret. The key id comes from the server, so it always matches the key secret.
    ========================================================================== */
 (function () {
     'use strict';
@@ -11,303 +19,602 @@
     var TX = function (k, v) { return Bestow.tx(k, v); };
     var $ = function (id) { return document.getElementById(id); };
 
+    var GATEWAY_URL = 'https://checkout.razorpay.com/v1/checkout.js';
+    var LAST_KEY = 'bestow_last_order';          /* shown on the thank-you page (this tab only) */
+    var PENDING_KEY = 'bestow_pending_payment';  /* paid, but the server has not confirmed yet */
+
     Bestow.define({
-        'checkout.empty_title': 'Your cart is empty',
-        'checkout.empty_text': 'Add a few items before you check out.',
-        'checkout.empty_cta': 'Browse Products',
-        'checkout.coupon_empty': 'Enter a coupon code',
-        'checkout.coupon_ok': 'Coupon applied. You save {amount}',
-        'checkout.coupon_remove': 'Remove',
-        'checkout.coupon_bad': 'This coupon is not valid',
-        'checkout.points_label': 'Use {n} loyalty points (saves {amount})',
-        'checkout.points_none': 'You have no loyalty points yet. Every paid order earns points.',
-        'checkout.guest_note': 'You are checking out as a guest. Sign in to save your address, earn loyalty points and upload photos.',
-        'checkout.fix_form': 'Please complete all required fields correctly',
-        'checkout.phone_invalid': 'Enter a valid 10 digit mobile number',
         'checkout.pin_invalid': 'Enter a valid 6 digit pincode',
-        'checkout.pay': 'Pay Securely with Razorpay',
-        'checkout.pay_amount': 'Pay {amount} Securely',
-        'checkout.preparing': 'Preparing your order',
+        'checkout.fill': 'Please fill in all the required details',
+        'checkout.name_invalid': 'Enter your full name',
+        'checkout.email_invalid': 'Enter a valid email address',
+        'checkout.phone_invalid': 'Enter a valid 10 digit mobile number',
+        'checkout.opening': 'Opening secure payment',
         'checkout.confirming': 'Confirming your payment',
-        'checkout.confirming_text': 'Please do not close this window.',
-        'checkout.no_gateway': 'The payment window could not load. Please disable any blocker and refresh.',
-        'checkout.cancelled': 'Payment was cancelled. Your cart is still saved.',
+        'checkout.cancelled': 'Payment cancelled. Your cart is saved, so you can try again.',
         'checkout.failed': 'Payment failed: {reason}',
-        'checkout.verify_failed': 'We could not confirm your payment yet. If money was deducted it will be confirmed automatically and you will receive an email. Contact us if you do not hear from us within an hour.',
-        'checkout.free': 'Free',
-        'checkout.saved_address': 'Use my saved address',
-        'checkout.address_filled': 'Saved address filled in',
-        'success.processing_title': 'Payment received',
-        'success.title': 'Thank you for your order',
-        'success.subtitle': 'Your payment was successful and your order is confirmed.',
-        'success.number': 'Order number',
-        'success.total': 'Amount paid',
+        'checkout.failed_generic': 'the payment could not be completed. Please try again or use another method',
+        'checkout.error': 'Something went wrong. Please try again.',
+        'checkout.price_changed': 'The total is now {total}. Please review it and press Pay again.',
+        'checkout.gateway_load': 'Secure payment could not load. Check your internet connection and try again.',
+        'checkout.coupon_enter': 'Enter a coupon code',
+        'checkout.coupon_ok': 'Coupon {code} applied. You save {amount}.',
+        'checkout.coupon_bad': 'This coupon cannot be used on your order',
+        'checkout.coupon_dropped': 'Coupon {code} no longer applies to your order, so it was removed.',
+        'checkout.points_label': 'Use {points} reward points and save {amount}',
+        'checkout.address_added': 'Your saved address was added',
+        'checkout.address_none': 'You have not saved an address yet. You can add one in My account.',
+        'checkout.free': 'FREE',
+        'checkout.ship_free': 'You have free shipping on this order.',
+        'checkout.ship_more': 'Add {amount} more to get free shipping.',
+        'checkout.personalised': 'Personalised',
+        'checkout.desc': 'Order {num}',
+        'checkout.late_ok': 'Your payment for order {num} is confirmed.',
+        'success.title': 'Thank you! Your order is confirmed',
+        'success.sub': 'A confirmation with your invoice is on its way to {email}.',
+        'success.order': 'Order number',
+        'success.amount': 'Amount paid',
         'success.eta': 'Estimated delivery',
-        'success.email_note': 'A confirmation email with your PDF invoice has been sent to {email}.',
-        'success.points': 'You earned {n} loyalty points with this order.',
-        'success.track': 'Track Order',
-        'success.invoice': 'Download Invoice',
-        'success.continue': 'Continue Shopping',
-        'success.whatsapp': 'Share on WhatsApp',
-        'success.invoice_wait': 'Your invoice is being prepared. It will be in your email shortly.'
+        'success.payment': 'Payment ID',
+        'success.invoice': 'Download invoice',
+        'success.track': 'Track order',
+        'success.shop': 'Continue shopping',
+        'success.whatsapp': 'Message us on WhatsApp',
+        'success.note': 'Personalised gifts are made to order. We will contact you if we need anything to finish your design.',
+        'success.pending_title': 'Payment received. Confirming your order',
+        'success.pending_sub': 'Your payment went through and we are confirming your order. You will get an email shortly. Please do not pay again. If you do not hear from us within an hour, message us with the payment ID below.',
+        'success.pending_check': 'Check again',
+        'success.pending_still': 'Still confirming. Please check again in a minute.',
+        'success.lost_title': 'Looking for an order?',
+        'success.lost_sub': 'Use your order number and email to see where your order is.',
+        'success.wa_text': 'Hello Bestow, I placed order {num} for {amount}. Payment ID: {payment}.'
     }, 'checkout');
 
-    var coupon = null;          // { code, discount }
-    var paying = false;
-    var balance = 0;
+    /* ------------------------------------------------------------------ state and helpers */
+    var S = {
+        bound: false, busy: false, paid: false,
+        coupon: null,        /* { code, discount } */
+        usePoints: false,
+        shown: null,         /* the totals currently on screen */
+        override: null       /* server totals, used only when the server disagreed with the preview */
+    };
 
-    function round2(n) { return Math.round((Number(n) + Number.EPSILON) * 100) / 100; }
+    function r2(n) { return Math.round((Number(n) + Number.EPSILON) * 100) / 100; }
+    function num(v, d) { var n = Number(v); return isFinite(n) ? n : d; }
+    function price(n) { return Utils.price(n); }
+    function val(id) { var el = $(id); return el ? String(el.value || '').trim() : ''; }
+    function show(id, on) { var el = $(id); if (el) el.style.display = on ? '' : 'none'; }
+    function setText(id, t) { var el = $(id); if (el) el.textContent = t; }
+    function loggedIn() { return !!(window.AppState && AppState.user); }
+    function points() { var p = window.AppState && AppState.profile; return Math.max(0, Math.floor(num(p && p.loyalty_points, 0))); }
+    function onCheckoutPage() { return !!(window.Router && Router.current && Router.current() && Router.current().name === 'checkout'); }
+    function sleep(ms) { return new Promise(function (res) { setTimeout(res, ms); }); }
+    function hasCustom(i) { var c = i && i.customization; return !!(c && ((c.fields && Object.keys(c.fields).length) || c.photo_path)); }
 
+    function ssGet(k) { try { var v = sessionStorage.getItem(k); return v ? JSON.parse(v) : null; } catch (e) { return null; } }
+    function ssSet(k, v) { try { sessionStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* private mode */ } }
+
+    function cartSignature(items) {
+        return items.map(function (i) { return i.key + ':' + i.quantity + ':' + i.price; }).join('|');
+    }
+
+    /* ------------------------------------------------------------------ totals (same rules as the server) */
     function compute() {
-        var s = Bestow.settings, t = Cart.totals();
-        var subtotal = t.subtotal;
-        var discount = coupon ? Math.min(coupon.discount, subtotal) : 0;
-        var pts = 0;
-        var chk = $('usePointsCheck');
-        if (chk && chk.checked && balance > 0) {
-            var cap = Math.floor((subtotal - discount) * Number(s.loyalty_redeem_max_percent) / 100);
-            pts = Math.max(0, Math.min(balance, cap));
+        var st = Bestow.settings;
+        var sub = Cart.totals().subtotal;
+        var disc = S.coupon ? Math.min(r2(S.coupon.discount), sub) : 0;
+        var cap = Math.max(0, Math.floor(((sub - disc) * num(st.loyalty_redeem_max_percent, 20)) / 100));
+        var avail = loggedIn() ? Math.min(points(), cap) : 0;
+        var pts = S.usePoints ? avail : 0;
+        var after = r2(Math.max(sub - disc - pts, 0));
+        var gc = $('giftWrapCheck');
+        var gift = gc && gc.checked ? num(st.gift_wrap_fee, 49) : 0;
+        var threshold = num(st.free_shipping_threshold, 999);
+        var ship = (after >= threshold || after === 0) ? 0 : num(st.shipping_fee, 79);
+        var gst = num(st.gst_percent, 18);
+        var tax = r2(((after + gift) * gst) / 100);
+        return {
+            subtotal: sub, discount: disc, points: pts, pointsAvail: avail, gift: gift, shipping: ship,
+            tax: tax, gst: gst, threshold: threshold, after: after, total: r2(after + gift + ship + tax)
+        };
+    }
+
+    function lineHtml(i) {
+        var detail = '';
+        if (hasCustom(i)) {
+            var f = i.customization.fields || {};
+            var bits = Object.keys(f).filter(function (k) { return f[k]; }).map(function (k) { return k + ': ' + f[k]; });
+            detail = '<span class="checkout-item-custom">' + Utils.esc(Utils.truncate(bits.length ? bits.join(', ') : T('checkout.personalised'), 80)) + '</span>';
         }
-        var after = Math.max(subtotal - discount - pts, 0);
-        var gift = $('giftWrapCheck') && $('giftWrapCheck').checked ? Number(s.gift_wrap_fee) || 0 : 0;
-        var shipping = after === 0 || after >= Number(s.free_shipping_threshold) ? 0 : Number(s.shipping_fee) || 0;
-        var tax = round2((after + gift) * Number(s.gst_percent) / 100);
-        return { subtotal: subtotal, discount: discount, points: pts, gift: gift, shipping: shipping, tax: tax, total: round2(after + gift + shipping + tax) };
+        return '<div class="checkout-item"><div class="checkout-item-img"><img src="' + Utils.esc(i.image || Utils.PLACEHOLDER) + '" alt="" loading="lazy">' +
+            '<span class="checkout-item-qty">' + i.quantity + '</span></div>' +
+            '<div><span class="checkout-item-name">' + Utils.esc(i.name) + '</span>' + detail + '</div>' +
+            '<span class="checkout-item-price">' + price(i.price * i.quantity) + '</span></div>';
     }
 
-    function renderSummary() {
-        var items = Cart.items();
-        $('checkoutItems').innerHTML = items.map(function (i) {
-            var cz = Cart.czSummary(i.customization);
-            return '<div class="checkout-item"><div class="checkout-item-img"><img src="' + Utils.esc(i.image) + '" alt="" loading="lazy"><span class="checkout-item-qty">' + i.quantity + '</span></div>' +
-                '<div class="checkout-item-info"><p class="checkout-item-name">' + Utils.esc(i.name) + '</p>' + (cz ? '<p class="checkout-item-custom">' + cz + '</p>' : '') + '</div>' +
-                '<span class="checkout-item-price">' + Utils.price(i.price * i.quantity) + '</span></div>';
-        }).join('');
-        var c = compute();
-        $('checkoutSubtotal').textContent = Utils.price(c.subtotal);
-        $('checkoutDiscountRow').style.display = c.discount > 0 ? '' : 'none';
-        $('checkoutDiscount').textContent = '- ' + Utils.price(c.discount);
-        $('checkoutPointsRow').style.display = c.points > 0 ? '' : 'none';
-        $('checkoutPoints').textContent = '- ' + Utils.price(c.points);
-        $('checkoutGiftRow').style.display = c.gift > 0 ? '' : 'none';
-        $('checkoutGift').textContent = Utils.price(c.gift);
-        $('checkoutShipping').textContent = c.shipping > 0 ? Utils.price(c.shipping) : T('checkout.free');
-        $('checkoutTax').textContent = Utils.price(c.tax);
-        $('checkoutTaxLabel').textContent = Bestow.settings.gst_percent;
-        $('checkoutTotal').textContent = Utils.price(c.total);
-        if (!paying) $('payNowBtn').innerHTML = UI.icon('shield-check', 'icon-sm') + ' <span>' + Utils.esc(T('checkout.pay_amount', { amount: Utils.price(c.total) })) + '</span>';
-        var th = Number(Bestow.settings.free_shipping_threshold);
-        var after = Math.max(c.subtotal - c.discount - c.points, 0);
+    function renderTotals() {
+        var t = compute();
+        if (S.override) t = Object.assign(t, S.override);
+        S.shown = t;
+        setText('checkoutSubtotal', price(t.subtotal));
+        show('checkoutDiscountRow', t.discount > 0); setText('checkoutDiscount', '-' + price(t.discount));
+        show('checkoutPointsRow', t.points > 0); setText('checkoutPoints', '-' + price(t.points));
+        show('checkoutGiftRow', t.gift > 0); setText('checkoutGift', price(t.gift));
+        setText('checkoutShipping', t.shipping === 0 ? T('checkout.free') : price(t.shipping));
+        setText('checkoutTaxLabel', String(t.gst));
+        setText('checkoutTax', price(t.tax));
+        setText('checkoutTotal', price(t.total));
         var note = $('checkoutShipNote');
-        if (note) note.textContent = th > 0 && after < th && after > 0 ? T('cart.free_more', { amount: Utils.price(th - after) }) : '';
-        refreshIcons();
+        if (note) {
+            if (t.shipping === 0) note.textContent = T('checkout.ship_free');
+            else if (t.threshold > 0) note.textContent = T('checkout.ship_more', { amount: price(Math.max(t.threshold - t.after, 0)) });
+            else note.textContent = '';
+        }
     }
 
-    function setCouponStatus(msg, kind) {
-        var el = $('couponStatus'); el.textContent = msg || ''; el.className = 'coupon-status' + (kind ? ' ' + kind : '');
-        $('removeCouponBtn').style.display = coupon ? '' : 'none';
+    function renderExtras() {
+        var t = S.shown || compute();
+        show('checkoutGuestNote', !loggedIn());
+        var p = window.AppState && AppState.profile;
+        show('savedAddressBtn', loggedIn() && !!(p && p.address_line1));
+        var can = loggedIn() && t.pointsAvail > 0;
+        show('pointsWrap', can);
+        if (can) setText('pointsLabel', T('checkout.points_label', { points: t.pointsAvail, amount: price(t.pointsAvail) }));
+        else { S.usePoints = false; var c = $('usePointsCheck'); if (c) c.checked = false; }
     }
 
+    /* recompute everything after any change the customer makes */
+    function refresh() { S.override = null; renderTotals(); renderExtras(); }
+
+    function render() {
+        var items = Cart.items();
+        show('checkoutEmpty', !items.length);
+        show('checkoutLayout', !!items.length);
+        if (!items.length) return;
+        $('checkoutItems').innerHTML = items.map(lineHtml).join('');
+        refresh();
+    }
+
+    function prefill() {
+        var p = window.AppState && AppState.profile;
+        if (!p) return;
+        [['checkoutName', p.full_name], ['checkoutEmail', p.email], ['checkoutPhone', p.phone]].forEach(function (x) {
+            var el = $(x[0]); if (el && x[1] && !el.value) el.value = x[1];
+        });
+    }
+
+    function useSavedAddress() {
+        var p = window.AppState && AppState.profile;
+        if (!p || !p.address_line1) { UI.toast(T('checkout.address_none'), 'info'); return; }
+        [['checkoutAddress1', p.address_line1], ['checkoutAddress2', p.address_line2], ['checkoutCity', p.city],
+         ['checkoutState', p.state], ['checkoutPincode', p.pincode]].forEach(function (x) { var el = $(x[0]); if (el) el.value = x[1] || ''; });
+        UI.toast(T('checkout.address_added'), 'success', 2200);
+    }
+
+    /* ------------------------------------------------------------------ coupon */
+    function couponStatus(msg, kind) {
+        var el = $('couponStatus'); if (!el) return;
+        el.textContent = msg || ''; el.className = 'coupon-status' + (kind ? ' ' + kind : '');
+    }
+    function couponUi(applied) {
+        show('applyCouponBtn', !applied); show('removeCouponBtn', applied);
+        var inp = $('couponCodeInput'); if (inp) inp.readOnly = !!applied;
+    }
     async function applyCoupon() {
-        var code = $('couponCodeInput').value.trim().toUpperCase();
-        if (!code) { setCouponStatus(T('checkout.coupon_empty'), 'bad'); return; }
+        var code = val('couponCodeInput').toUpperCase();
+        if (!code) { couponStatus(T('checkout.coupon_enter'), 'bad'); return; }
         var btn = $('applyCouponBtn'); UI.setLoading(btn, true, '');
         var r = await API.coupons.validate(code, Cart.totals().subtotal);
         UI.setLoading(btn, false);
-        var d = r.data;
-        if (!d || !d.valid) { coupon = null; setCouponStatus((d && d.message) || T('checkout.coupon_bad'), 'bad'); renderSummary(); return; }
-        coupon = { code: d.code, discount: Number(d.discount) };
-        setCouponStatus(T('checkout.coupon_ok', { amount: Utils.price(d.discount) }), 'good');
-        renderSummary();
+        var d = r && r.data;
+        if (r.error || !d || !d.valid) {
+            S.coupon = null; couponUi(false); couponStatus((d && d.message) || T('checkout.coupon_bad'), 'bad'); refresh(); return;
+        }
+        S.coupon = { code: d.code || code, discount: num(d.discount, 0) };
+        $('couponCodeInput').value = S.coupon.code;
+        couponUi(true); couponStatus(T('checkout.coupon_ok', { code: S.coupon.code, amount: price(S.coupon.discount) }), 'good'); refresh();
+    }
+    function removeCoupon(silent) {
+        S.coupon = null; couponUi(false); couponStatus('', '');
+        var inp = $('couponCodeInput'); if (inp) inp.value = '';
+        refresh();
+    }
+    /* the cart changed: make sure the coupon still applies to the new subtotal */
+    async function syncCoupon() {
+        if (!S.coupon) return;
+        var sub = Cart.totals().subtotal;
+        if (!sub) { removeCoupon(true); return; }
+        var r = await API.coupons.validate(S.coupon.code, sub);
+        var d = r && r.data;
+        if (r.error || !d || !d.valid) {
+            var code = S.coupon.code; removeCoupon(true); UI.toast(T('checkout.coupon_dropped', { code: code }), 'warning', 5000);
+        } else S.coupon.discount = num(d.discount, 0);
     }
 
-    function removeCoupon() { coupon = null; $('couponCodeInput').value = ''; setCouponStatus('', ''); renderSummary(); }
-
-    async function revalidateCoupon() {
-        if (!coupon) return;
-        var r = await API.coupons.validate(coupon.code, Cart.totals().subtotal);
-        if (!r.data || !r.data.valid) { coupon = null; setCouponStatus((r.data && r.data.message) || '', 'bad'); }
-        else coupon.discount = Number(r.data.discount);
-        renderSummary();
+    /* ------------------------------------------------------------------ form */
+    var REQUIRED = ['checkoutName', 'checkoutPhone', 'checkoutEmail', 'checkoutAddress1', 'checkoutPincode', 'checkoutCity', 'checkoutState'];
+    function mark(id, bad) {
+        var el = $(id); if (!el) return;
+        el.style.borderColor = bad ? 'var(--red)' : '';
+        if (bad) el.setAttribute('aria-invalid', 'true'); else el.removeAttribute('aria-invalid');
     }
-
-    function fillFromProfile(force) {
-        var p = window.AppState && AppState.profile; if (!p) return;
-        var set = function (id, v) { var el = $(id); if (el && v && (force || !el.value)) el.value = v; };
-        set('checkoutName', p.full_name); set('checkoutEmail', p.email); set('checkoutPhone', p.phone);
-        set('checkoutAddress1', p.address_line1); set('checkoutAddress2', p.address_line2);
-        set('checkoutCity', p.city); set('checkoutState', p.state); set('checkoutPincode', p.pincode);
-    }
-
-    function validate() {
-        var form = $('checkoutForm');
-        if (!form.checkValidity()) { form.reportValidity(); UI.toast(T('checkout.fix_form'), 'warning'); return false; }
-        if (!Utils.isPhone($('checkoutPhone').value)) { UI.toast(T('checkout.phone_invalid'), 'warning'); $('checkoutPhone').focus(); return false; }
-        if (!Utils.isPincode($('checkoutPincode').value)) { UI.toast(T('checkout.pin_invalid'), 'warning'); $('checkoutPincode').focus(); return false; }
-        return true;
-    }
-
-    function overlay(show, title, text) {
-        var o = $('payingOverlay'); o.classList.toggle('active', !!show);
-        if (show) { $('payingTitle').textContent = title || ''; $('payingText').textContent = text || ''; }
-        document.body.classList.toggle('no-scroll', !!show || !!document.querySelector('.modal-overlay.active'));
-    }
-
-    function stop() { paying = false; overlay(false); UI.setLoading($('payNowBtn'), false); renderSummary(); }
-
-    async function pay() {
-        if (paying) return;
-        if (!Cart.items().length) { UI.toast(T('checkout.empty_title'), 'warning'); return; }
-        if (!validate()) return;
-        if (!window.Razorpay) { UI.toast(T('checkout.no_gateway'), 'error', 7000); return; }
-        paying = true;
-        var btn = $('payNowBtn'); UI.setLoading(btn, true, T('checkout.preparing'));
-
-        var c = compute();
-        var body = {
-            items: Cart.items().map(function (i) { return { product_id: i.product_id, quantity: i.quantity, customization: i.customization || undefined }; }),
-            customer: { name: $('checkoutName').value.trim(), email: $('checkoutEmail').value.trim().toLowerCase(), phone: $('checkoutPhone').value.trim() },
-            shipping_address: {
-                address_line1: $('checkoutAddress1').value.trim(), address_line2: $('checkoutAddress2').value.trim(),
-                city: $('checkoutCity').value.trim(), state: $('checkoutState').value.trim(), pincode: $('checkoutPincode').value.trim()
-            },
-            coupon_code: coupon ? coupon.code : '',
-            notes: $('checkoutNotes').value.trim(),
-            gift_wrap: !!($('giftWrapCheck') && $('giftWrapCheck').checked),
-            gift_message: $('giftMessage') ? $('giftMessage').value.trim() : '',
-            points_to_use: c.points
+    function readForm() {
+        return {
+            name: val('checkoutName'), phone: val('checkoutPhone'), email: val('checkoutEmail'),
+            address_line1: val('checkoutAddress1'), address_line2: val('checkoutAddress2'),
+            pincode: val('checkoutPincode'), city: val('checkoutCity'), state: val('checkoutState'), notes: val('checkoutNotes')
         };
-
-        var r = await API.fn('create-payment-order', body);
-        if (r.error || !r.data || !r.data.ok) {
-            stop();
-            UI.toast((r.error && r.error.message) || (r.data && r.data.message) || T('shop.load_error'), 'error', 6500);
-            if (r.error && /stock|available/i.test(r.error.message)) Cart.sync();
-            return;
-        }
-        var o = r.data;
-        var rzp;
-        try {
-            rzp = new window.Razorpay({
-                key: o.key_id, amount: o.amount, currency: o.currency, order_id: o.razorpay_order_id,
-                name: Bestow.branding.brand_name, description: 'Order ' + o.order_number,
-                image: Bestow.branding.logo_colour,
-                prefill: { name: body.customer.name, email: body.customer.email, contact: body.customer.phone },
-                notes: { order_number: o.order_number },
-                theme: { color: '#de2128' },
-                modal: { ondismiss: function () { if (paying && !$('payingOverlay').classList.contains('active')) { stop(); UI.toast(T('checkout.cancelled'), 'info', 5000); } }, confirm_close: true },
-                handler: function (resp) { onPaid(resp, o, body); }
-            });
-            rzp.on('payment.failed', function (resp) {
-                var reason = resp && resp.error && resp.error.description ? resp.error.description : 'Please try another method';
-                stop(); UI.toast(T('checkout.failed', { reason: reason }), 'error', 7000);
-            });
-            rzp.open();
-        } catch (e) {
-            stop(); UI.toast(T('checkout.no_gateway'), 'error', 7000);
-        }
     }
-
-    async function onPaid(resp, order, body) {
-        overlay(true, T('checkout.confirming'), T('checkout.confirming_text'));
-        var v = await API.fn('verify-payment', {
-            razorpay_order_id: resp.razorpay_order_id, razorpay_payment_id: resp.razorpay_payment_id, razorpay_signature: resp.razorpay_signature
+    /* returns the form values, or null after showing what is wrong */
+    function validate() {
+        REQUIRED.forEach(function (id) { mark(id, false); });
+        var f = readForm(), bad = null, msg = '';
+        function fail(id, m) { mark(id, true); if (!bad) { bad = id; msg = m; } }
+        REQUIRED.forEach(function (id) {
+            var key = { checkoutName: 'name', checkoutPhone: 'phone', checkoutEmail: 'email', checkoutAddress1: 'address_line1', checkoutPincode: 'pincode', checkoutCity: 'city', checkoutState: 'state' }[id];
+            if (!f[key]) fail(id, T('checkout.fill'));
         });
-        if (v.error || !v.data || !v.data.ok) {
-            overlay(false); paying = false; UI.setLoading($('payNowBtn'), false);
-            UI.toast(T('checkout.verify_failed'), 'warning', 12000);
-            Utils.storage.set('bestow_last_order', { order_number: order.order_number, email: body.customer.email, total: order.breakdown.total, pending: true });
-            Cart.clear();
-            Router.go('order-success', order.order_number);
-            return;
+        if (!bad) {
+            if (f.name.length < 2) fail('checkoutName', T('checkout.name_invalid'));
+            if (!Utils.isPhone(f.phone)) fail('checkoutPhone', T('checkout.phone_invalid'));
+            if (!Utils.isEmail(f.email)) fail('checkoutEmail', T('checkout.email_invalid'));
+            if (!Utils.isPincode(f.pincode)) fail('checkoutPincode', T('checkout.pin_invalid'));
+        } else {
+            /* highlight every empty required field, not just the first */
+            REQUIRED.forEach(function (id) { if (!val(id)) mark(id, true); });
         }
-        Utils.storage.set('bestow_last_order', { order_number: v.data.order_number, email: body.customer.email, total: order.breakdown.total, order_id: v.data.order_id });
-        Cart.clear(); coupon = null;
-        paying = false; overlay(false);
-        UI.setLoading($('payNowBtn'), false);
-        Router.go('order-success', v.data.order_number);
-        if (window.Features && Features.confetti) Features.confetti();
+        if (bad) { UI.toast(msg, 'warning'); var el = $(bad); if (el) el.focus(); return null; }
+        return f;
     }
 
-    /* ---------- page loaders ---------- */
-    var Checkout = {
-        load: async function () {
-            var empty = !Cart.items().length;
-            $('checkoutEmpty').style.display = empty ? '' : 'none';
-            $('checkoutLayout').style.display = empty ? 'none' : '';
-            if (empty) return;
+    /* ------------------------------------------------------------------ Razorpay window */
+    var gatewayWait = null;
+    function gatewayReady() { return typeof window.Razorpay === 'function'; }
+    function ensureGateway() {
+        if (gatewayReady()) return Promise.resolve(true);
+        if (gatewayWait) return gatewayWait;
+        gatewayWait = new Promise(function (resolve) {
+            var waited = 0;
+            /* the page already asks for the script; give it a moment before adding another request */
+            var poll = setInterval(function () {
+                waited += 100;
+                if (gatewayReady()) { clearInterval(poll); resolve(true); }
+                else if (waited >= 2000) {
+                    clearInterval(poll);
+                    var s = document.createElement('script');
+                    s.src = GATEWAY_URL; s.async = true;
+                    var finished = false;
+                    var done = function (ok) {
+                        if (finished) return; finished = true;
+                        if (!ok && s.parentNode) s.parentNode.removeChild(s);
+                        resolve(ok && gatewayReady());
+                    };
+                    s.onload = function () { done(true); };
+                    s.onerror = function () { done(false); };
+                    setTimeout(function () { done(gatewayReady()); }, 12000);
+                    document.head.appendChild(s);
+                }
+            }, 100);
+        }).then(function (ok) { if (!ok) gatewayWait = null; return ok; });
+        return gatewayWait;
+    }
+
+    function release() {
+        S.busy = false;
+        UI.setLoading($('payNowBtn'), false);
+    }
+
+    function openGateway(d, f) {
+        var logo = Bestow.branding && Bestow.branding.logo_colour;
+        var digits = String(f.phone).replace(/\D/g, '').slice(-10);
+        var opts = {
+            key: d.key_id,
+            order_id: d.razorpay_order_id,
+            amount: d.amount,
+            currency: d.currency || 'INR',
+            name: (Bestow.branding && Bestow.branding.brand_name) || 'Bestow',
+            description: T('checkout.desc', { num: d.order_number }),
+            prefill: { name: f.name, email: f.email, contact: '+91' + digits },
+            notes: { order_number: d.order_number },
+            theme: { color: '#de2128' },
+            modal: {
+                confirm_close: true,
+                ondismiss: function () {
+                    if (S.paid) return;
+                    release();
+                    UI.toast(T('checkout.cancelled'), 'info', 5000);
+                }
+            },
+            handler: function (resp) { onPaid(d, f, resp); }
+        };
+        if (/^https:\/\//i.test(logo || '')) opts.image = logo;
+        var rz = new window.Razorpay(opts);
+        rz.on('payment.failed', function (resp) {
+            var e = resp && resp.error;
+            UI.toast(T('checkout.failed', { reason: (e && (e.description || e.reason)) || T('checkout.failed_generic') }), 'error', 8000);
+        });
+        rz.open();
+    }
+
+    /* ------------------------------------------------------------------ paying */
+    async function onSubmit(ev) {
+        ev.preventDefault();
+        if (S.busy) return;
+        var f = validate();
+        if (!f) return;
+        if (!Cart.items().length) { render(); return; }
+
+        S.busy = true; S.paid = false;
+        UI.setLoading($('payNowBtn'), true, T('checkout.opening'));
+        var opened = false;
+        try {
+            /* make sure prices and stock in the cart are current before we ask the server */
+            var before = cartSignature(Cart.items());
             await Cart.sync();
-            if (!Cart.items().length) { $('checkoutEmpty').style.display = ''; $('checkoutLayout').style.display = 'none'; return; }
+            var items = Cart.items();
+            if (!items.length || cartSignature(items) !== before) { await syncCoupon(); render(); return; }
 
-            var user = window.AppState && AppState.user;
-            $('checkoutGuestNote').style.display = user ? 'none' : '';
-            $('savedAddressBtn').style.display = user ? '' : 'none';
-            balance = user && AppState.profile ? Number(AppState.profile.loyalty_points) || 0 : 0;
-            var wrap = $('pointsWrap');
-            if (user && balance > 0) {
-                wrap.style.display = '';
-                var cap = Math.floor(Cart.totals().subtotal * Number(Bestow.settings.loyalty_redeem_max_percent) / 100);
-                var usable = Math.min(balance, cap);
-                $('pointsLabel').textContent = T('checkout.points_label', { n: usable, amount: Utils.price(usable) });
-            } else wrap.style.display = 'none';
-            $('usePointsCheck').checked = false;
-            fillFromProfile(false);
-            await revalidateCoupon();
-            renderSummary();
-        },
-
-        loadSuccess: async function (ctx) {
-            var num = ctx.param, box = $('successContent');
-            var last = Utils.storage.get('bestow_last_order', null);
-            var order = null;
-            if (window.AppState && AppState.user) {
-                var r = await API.orders.mine(AppState.user.id);
-                order = (r.data || []).find(function (o) { return o.order_number === num; }) || null;
+            var gateway = ensureGateway();
+            var t = S.shown || compute();
+            var res = await API.fn('create-payment-order', {
+                items: items.map(function (i) { return { product_id: i.product_id, quantity: i.quantity, customization: hasCustom(i) ? i.customization : undefined }; }),
+                customer: { name: f.name, email: f.email, phone: f.phone },
+                shipping_address: { address_line1: f.address_line1, address_line2: f.address_line2, city: f.city, state: f.state, pincode: f.pincode },
+                coupon_code: S.coupon ? S.coupon.code : '',
+                points_to_use: t.points,
+                gift_wrap: !!($('giftWrapCheck') && $('giftWrapCheck').checked),
+                gift_message: $('giftWrapCheck') && $('giftWrapCheck').checked ? val('giftMessage') : '',
+                notes: f.notes
+            });
+            var d = res.data;
+            if (res.error || !d || !d.ok || !d.razorpay_order_id || !d.key_id) {
+                UI.toast((res.error && res.error.message) || (d && d.message) || T('checkout.error'), 'error', 7000);
+                return;
             }
-            var pending = last && last.order_number === num && last.pending;
-            var email = (order && order.customer_email) || (last && last.email) || '';
-            var total = order ? order.total_amount : (last && last.total) || 0;
-            var eta = order && order.estimated_delivery ? Utils.date(order.estimated_delivery) : (function () { var e = Shop.etaRange(); return e.from + ' - ' + e.to; })();
-            box.innerHTML =
-                '<div class="success-card glass"><div class="success-badge">' + UI.icon('check', 'success-check') + '</div>' +
-                '<h2>' + TX(pending ? 'success.processing_title' : 'success.title') + '</h2>' +
-                '<p class="success-sub">' + TX('success.subtitle') + '</p>' +
-                '<div class="success-grid"><div><span class="k">' + TX('success.number') + '</span><strong class="v">' + Utils.esc(num) + '</strong></div>' +
-                '<div><span class="k">' + TX('success.total') + '</span><strong class="v">' + Utils.price(total) + '</strong></div>' +
-                '<div><span class="k">' + TX('success.eta') + '</span><strong class="v">' + Utils.esc(eta) + '</strong></div></div>' +
-                (email ? '<p class="success-note">' + UI.icon('mail-check', 'icon-sm') + ' ' + TX('success.email_note', { email: email }) + '</p>' : '') +
-                (order && order.points_earned ? '<p class="success-note">' + UI.icon('star', 'icon-sm') + ' ' + TX('success.points', { n: order.points_earned }) + '</p>' : '') +
-                '<div class="success-actions">' +
-                '<button class="btn btn-primary" data-route="track-order">' + UI.icon('map-pin', 'icon-sm') + ' ' + TX('success.track') + '</button>' +
-                (order ? '<button class="btn btn-outline" id="successInvoiceBtn">' + UI.icon('file-text', 'icon-sm') + ' ' + TX('success.invoice') + '</button>' : '') +
-                '<button class="btn btn-ghost" id="successWaBtn">' + UI.icon('message-circle', 'icon-sm') + ' ' + TX('success.whatsapp') + '</button>' +
-                '<button class="btn btn-ghost" data-route="shop">' + TX('success.continue') + '</button></div></div>';
-            var inv = $('successInvoiceBtn');
-            if (inv) inv.addEventListener('click', function () { Orders.downloadInvoice(order, inv); });
-            $('successWaBtn').addEventListener('click', function () { WhatsApp.shareOrder(order || { order_number: num, total_amount: total, order_status: 'confirmed' }); });
-            refreshIcons();
-        },
+            if (!(await gateway)) { UI.toast(T('checkout.gateway_load'), 'error', 7000); return; }
 
-        bind: function () {
-            $('applyCouponBtn').addEventListener('click', applyCoupon);
-            $('removeCouponBtn').addEventListener('click', removeCoupon);
-            $('couponCodeInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); applyCoupon(); } });
-            $('payNowBtn').addEventListener('click', pay);
-            $('checkoutForm').addEventListener('submit', function (e) { e.preventDefault(); pay(); });
-            $('giftWrapCheck').addEventListener('change', function () { $('giftMessageWrap').style.display = this.checked ? '' : 'none'; renderSummary(); });
-            $('usePointsCheck').addEventListener('change', renderSummary);
-            $('savedAddressBtn').addEventListener('click', function () { fillFromProfile(true); UI.toast(T('checkout.address_filled'), 'success', 1800); });
-            $('checkoutPincode').addEventListener('input', async function () {
-                var v = this.value.replace(/\D/g, '').slice(0, 6); this.value = v;
-                if (v.length === 6) {
-                    var place = await Shop.lookupPincode(v);
-                    if (place) { if (!$('checkoutCity').value) $('checkoutCity').value = place.city; if (!$('checkoutState').value) $('checkoutState').value = place.state; }
+            /* the server is the authority: if its total differs from the preview, show it and stop */
+            var serverTotal = r2(d.amount / 100);
+            if (Math.abs(serverTotal - t.total) > 0.009) {
+                var b = d.breakdown || {};
+                S.override = { subtotal: num(b.subtotal, t.subtotal), discount: num(b.discount, 0), points: num(b.points_used, 0), gift: num(b.gift_fee, 0), shipping: num(b.shipping, 0), tax: num(b.tax, 0), total: serverTotal };
+                renderTotals(); renderExtras();
+                UI.toast(T('checkout.price_changed', { total: price(serverTotal) }), 'warning', 8000);
+                return;
+            }
+            openGateway(d, f);
+            opened = true;   /* the button stays busy until the payment window finishes */
+        } catch (e) {
+            console.error('[Checkout]', e && e.message ? e.message : e);
+            UI.toast(T('checkout.error'), 'error');
+        } finally {
+            if (!opened) release();
+        }
+    }
+
+    async function verifyPayment(pay) {
+        var waits = [0, 1500, 4000], last = '';
+        for (var i = 0; i < waits.length; i++) {
+            if (waits[i]) await sleep(waits[i]);
+            var r = await API.fn('verify-payment', pay);
+            if (!r.error && r.data && r.data.ok) return { ok: true, data: r.data };
+            last = (r.error && r.error.message) || (r.data && r.data.message) || '';
+            if (/signature could not be verified|missing payment/i.test(last)) break;   /* retrying cannot fix these */
+        }
+        return { ok: false, message: last };
+    }
+
+    function etaText() {
+        var days = num(Bestow.settings.estimated_days_max, 7);
+        return Utils.date(new Date(Date.now() + days * 86400000));
+    }
+
+    /* the server confirmed the payment */
+    function confirmed(rec, data) {
+        Utils.storage.remove(PENDING_KEY);
+        var sum = {
+            order_id: (data && data.order_id) || rec.order_id,
+            order_number: (data && data.order_number) || rec.order_number,
+            invoice_number: (data && data.invoice_number) || '',
+            email: rec.email, total: rec.total, payment_id: rec.payment_id, eta: rec.eta || etaText()
+        };
+        ssSet(LAST_KEY, sum);
+        return sum;
+    }
+
+    function afterPurchase(sum) {
+        Cart.clear(); S.coupon = null; S.usePoints = false; couponUi(false); couponStatus('', '');
+        if (typeof window.gtag === 'function') {
+            try { window.gtag('event', 'purchase', { transaction_id: sum.order_number, value: sum.total, currency: 'INR' }); } catch (e) { /* analytics must never break checkout */ }
+        }
+        /* points earned and spent: refresh the balance shown in the header */
+        if (loggedIn()) {
+            API.profile.get(AppState.user.id).then(function (r) {
+                if (r.data) {
+                    AppState.profile = Object.assign(AppState.profile || {}, r.data);
+                    document.querySelectorAll('.js-points-badge').forEach(function (b) { b.textContent = r.data.loyalty_points || 0; });
                 }
             });
-            document.addEventListener('cart:change', function () {
-                if (Router.current().name === 'checkout' && !paying) { $('checkoutEmpty').style.display = Cart.items().length ? 'none' : ''; $('checkoutLayout').style.display = Cart.items().length ? '' : 'none'; renderSummary(); revalidateCoupon(); }
-            });
         }
+    }
+
+    async function onPaid(d, f, resp) {
+        S.paid = true;
+        var pay = {
+            razorpay_order_id: (resp && resp.razorpay_order_id) || d.razorpay_order_id,
+            razorpay_payment_id: resp && resp.razorpay_payment_id,
+            razorpay_signature: resp && resp.razorpay_signature
+        };
+        var rec = {
+            order_id: d.order_id, order_number: d.order_number, email: f.email, total: r2(d.amount / 100),
+            payment_id: pay.razorpay_payment_id, eta: etaText(), pay: pay, at: Date.now()
+        };
+        /* kept until the server confirms, so a closed tab or a dropped connection cannot lose it */
+        Utils.storage.set(PENDING_KEY, rec);
+        UI.setLoading($('payNowBtn'), true, T('checkout.confirming'));
+
+        var r = await verifyPayment(pay);
+        release();
+        if (r.ok) {
+            var sum = confirmed(rec, r.data);
+            afterPurchase(sum);
+            Router.go('order-success', sum.order_number);
+        } else {
+            /* money was taken. The webhook will still confirm the order, so do not ask the customer to pay again */
+            console.warn('[Checkout] payment taken, confirmation pending:', r.message);
+            afterPurchase({ order_number: rec.order_number, total: rec.total });
+            Router.go('order-success', rec.order_number, { pending: '1' });
+        }
+    }
+
+    /* a payment was taken earlier but never confirmed (browser closed, offline): try again quietly */
+    async function bootRetry() {
+        var rec = Utils.storage.get(PENDING_KEY, null);
+        if (!rec || !rec.pay || !rec.order_number) return;
+        if (Date.now() - num(rec.at, 0) > 7 * 86400000) { Utils.storage.remove(PENDING_KEY); return; }
+        var r = await verifyPayment(rec.pay);
+        if (r.ok) {
+            confirmed(rec, r.data);
+            UI.toast(T('checkout.late_ok', { num: rec.order_number }), 'success', 7000);
+            var here = window.Router && Router.current && Router.current();
+            if (here && here.name === 'order-success') loadSuccess({ param: rec.order_number, query: {} });
+        }
+    }
+
+    /* ------------------------------------------------------------------ thank-you page */
+    function gridCell(labelKey, value) {
+        return '<div><small class="text-muted">' + TX(labelKey) + '</small><br><strong>' + Utils.esc(value) + '</strong></div>';
+    }
+
+    function renderConfirmed(box, s) {
+        box.innerHTML =
+            '<div class="success-badge">' + UI.icon('check') + '</div>' +
+            '<h1>' + TX('success.title') + '</h1>' +
+            '<p class="success-sub">' + TX('success.sub', { email: s.email || '' }) + '</p>' +
+            '<div class="success-grid">' +
+                gridCell('success.order', s.order_number) +
+                gridCell('success.amount', price(s.total)) +
+                gridCell('success.eta', s.eta || etaText()) +
+                (s.payment_id ? gridCell('success.payment', s.payment_id) : '') +
+            '</div>' +
+            '<div class="success-actions">' +
+                (loggedIn() && s.order_id ? '<button type="button" class="btn btn-primary" data-success="invoice">' + UI.icon('file-text') + ' ' + TX('success.invoice') + '</button>' : '') +
+                '<button type="button" class="btn ' + (loggedIn() && s.order_id ? 'btn-outline' : 'btn-primary') + '" data-success="track">' + UI.icon('truck') + ' ' + TX('success.track') + '</button>' +
+                '<button type="button" class="btn btn-outline" data-success="whatsapp">' + UI.icon('message-circle') + ' ' + TX('success.whatsapp') + '</button>' +
+                '<button type="button" class="btn btn-ghost" data-success="shop">' + TX('success.shop') + '</button>' +
+            '</div>' +
+            '<p class="success-note">' + TX('success.note') + '</p>';
+        box._sum = s;
+        refreshIcons();
+    }
+
+    function renderPending(box, rec) {
+        box.innerHTML =
+            '<div class="success-badge">' + UI.icon('clock') + '</div>' +
+            '<h1>' + TX('success.pending_title') + '</h1>' +
+            '<p class="success-sub">' + TX('success.pending_sub') + '</p>' +
+            '<div class="success-grid">' +
+                gridCell('success.order', rec.order_number) +
+                gridCell('success.amount', price(rec.total)) +
+                gridCell('success.payment', rec.payment_id || '-') +
+            '</div>' +
+            '<div class="success-actions">' +
+                '<button type="button" class="btn btn-primary" data-success="recheck">' + UI.icon('refresh-cw') + ' ' + TX('success.pending_check') + '</button>' +
+                '<button type="button" class="btn btn-outline" data-success="whatsapp">' + UI.icon('message-circle') + ' ' + TX('success.whatsapp') + '</button>' +
+            '</div>';
+        box._sum = rec;
+        refreshIcons();
+    }
+
+    function renderLost(box, number) {
+        box.innerHTML =
+            '<div class="success-badge">' + UI.icon('search') + '</div>' +
+            '<h1>' + TX('success.lost_title') + '</h1>' +
+            '<p class="success-sub">' + TX('success.lost_sub') + '</p>' +
+            '<div class="success-actions">' +
+                '<button type="button" class="btn btn-primary" data-success="track">' + UI.icon('truck') + ' ' + TX('success.track') + '</button>' +
+                '<button type="button" class="btn btn-ghost" data-success="shop">' + TX('success.shop') + '</button>' +
+            '</div>';
+        box._sum = { order_number: number || '' };
+        refreshIcons();
+    }
+
+    function loadSuccess(ctx) {
+        var box = $('successContent');
+        if (!box) return;
+        var number = ctx && ctx.param ? String(ctx.param) : '';
+        var pending = Utils.storage.get(PENDING_KEY, null);
+        var last = ssGet(LAST_KEY);
+        if (pending && pending.order_number && (!number || pending.order_number === number)) { renderPending(box, pending); return; }
+        if (last && last.order_number && (!number || last.order_number === number)) { renderConfirmed(box, last); return; }
+        renderLost(box, number);
+    }
+
+    async function recheck(box, btn) {
+        var rec = box._sum;
+        if (!rec || !rec.pay) return;
+        UI.setLoading(btn, true, '');
+        var r = await verifyPayment(rec.pay);
+        UI.setLoading(btn, false);
+        if (r.ok) { var sum = confirmed(rec, r.data); renderConfirmed(box, sum); UI.toast(T('checkout.late_ok', { num: sum.order_number }), 'success', 6000); }
+        else UI.toast(T('success.pending_still'), 'info', 5000);
+    }
+
+    function onSuccessClick(e) {
+        var b = e.target.closest('[data-success]');
+        if (!b) return;
+        var box = $('successContent'), s = (box && box._sum) || {}, a = b.getAttribute('data-success');
+        if (a === 'shop') Router.go('shop');
+        else if (a === 'track') Router.go('track-order', s.order_number || '', s.email ? { email: s.email } : undefined);
+        else if (a === 'invoice') Orders.downloadInvoice({ id: s.order_id }, b);
+        else if (a === 'recheck') recheck(box, b);
+        else if (a === 'whatsapp') {
+            var wa = String(Bestow.settings.whatsapp || '916382052530').replace(/\D/g, '');
+            var text = T('success.wa_text', { num: s.order_number || '', amount: price(s.total), payment: s.payment_id || '-' });
+            window.open('https://wa.me/' + wa + '?text=' + encodeURIComponent(text), '_blank', 'noopener');
+        }
+    }
+
+    /* ------------------------------------------------------------------ public */
+    var cartTimer = null;
+    function onCartChange() {
+        if (!onCheckoutPage()) return;
+        clearTimeout(cartTimer);
+        cartTimer = setTimeout(async function () { await syncCoupon(); render(); }, 60);
+    }
+
+    var Checkout = {
+        /* called once when the page starts */
+        bind: function () {
+            if (S.bound) return;
+            var form = $('checkoutForm');
+            if (!form) return;
+            S.bound = true;
+            form.addEventListener('submit', onSubmit);
+            form.addEventListener('input', function (e) { if (e.target && e.target.id && REQUIRED.indexOf(e.target.id) > -1) mark(e.target.id, false); });
+            $('giftWrapCheck').addEventListener('change', function () { show('giftMessageWrap', this.checked); refresh(); });
+            $('usePointsCheck').addEventListener('change', function () { S.usePoints = this.checked; refresh(); });
+            $('applyCouponBtn').addEventListener('click', applyCoupon);
+            $('removeCouponBtn').addEventListener('click', function () { removeCoupon(); });
+            $('couponCodeInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); applyCoupon(); } });
+            $('savedAddressBtn').addEventListener('click', useSavedAddress);
+            var success = $('successContent'); if (success) success.addEventListener('click', onSuccessClick);
+            document.addEventListener('cart:change', onCartChange);
+            bootRetry();
+        },
+
+        /* called every time the checkout page opens or the sign-in state changes */
+        load: async function () {
+            Checkout.bind();
+            prefill();
+            render();
+            if (!Cart.items().length) return;
+            await Cart.sync();
+            await syncCoupon();
+            render();
+        },
+
+        loadSuccess: loadSuccess
     };
     window.Checkout = Checkout;
 })();
